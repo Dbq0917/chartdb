@@ -5,6 +5,10 @@ import {
     isKeyword,
     strHasQuotes,
 } from './common';
+import {
+    dedupeSqlStatements,
+    wrapSqlScriptWithTransaction,
+} from '@/lib/data/sql-statements';
 import type { Diagram } from '@/lib/domain/diagram';
 import type { DBTable } from '@/lib/domain/db-table';
 import type { DBField } from '@/lib/domain/db-field';
@@ -158,18 +162,16 @@ export function exportSQLite({
     const tables = diagram.tables;
     const relationships = diagram.relationships;
 
-    // Start SQL script - SQLite doesn't use schemas, so we skip schema creation
-    let sqlScript = '-- SQLite database export\n';
+    // Body of the script; the shared transaction wrapper adds the balanced
+    // BEGIN/COMMIT markers and the canonical surrounding whitespace.
+    let sqlScript = '';
 
-    // Add PRAGMA foreign_keys = ON if there are relationships
-    if (relationships && relationships.length > 0) {
-        sqlScript += 'PRAGMA foreign_keys = ON;\n\n';
-    }
-
-    // Begin transaction for faster import
-    sqlScript += 'BEGIN TRANSACTION;\n';
-
-    // SQLite doesn't have sequences, so we skip sequence creation
+    // PRAGMA is emitted as a preamble before the transaction when the diagram
+    // has relationships (foreign keys are defined inline).
+    const pragmaPreamble =
+        relationships && relationships.length > 0
+            ? 'PRAGMA foreign_keys = ON;'
+            : '';
 
     // SQLite system tables that should be skipped
     const sqliteSystemTables = [
@@ -183,7 +185,7 @@ export function exportSQLite({
 
     if (!onlyRelationships) {
         // Generate table creation SQL
-        sqlScript += tables
+        const tableStatements = tables
             .map((table: DBTable) => {
                 // Skip views
                 if (table.isView) {
@@ -460,14 +462,16 @@ export function exportSQLite({
                     })()
                 }\n`;
             })
-            .filter(Boolean) // Remove empty strings (views)
-            .join('\n');
+            .filter(Boolean); // Remove empty strings (views)
+        sqlScript += dedupeSqlStatements(tableStatements).join('\n');
     }
     // Foreign keys are now included inline in CREATE TABLE statements
     // No need for separate ALTER TABLE statements in SQLite
 
-    // Commit transaction
-    sqlScript += '\nCOMMIT;\n';
-
-    return sqlScript;
+    return wrapSqlScriptWithTransaction({
+        header: '-- SQLite database export',
+        begin: 'BEGIN TRANSACTION;',
+        preamble: pragmaPreamble,
+        body: sqlScript,
+    });
 }

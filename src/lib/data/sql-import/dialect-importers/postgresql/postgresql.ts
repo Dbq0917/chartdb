@@ -7,8 +7,10 @@ import type {
     SQLForeignKey,
     SQLEnumType,
     SQLCheckConstraint,
+    SQLSkippedStatement,
 } from '../../common';
 import { buildSQLFromAST } from '../../common';
+import { normalizeSqlStatementBody } from '@/lib/data/sql-statements';
 import { DatabaseType } from '@/lib/domain/database-type';
 import type {
     TableReference,
@@ -2227,11 +2229,73 @@ export async function fromPostgres(
         );
     });
 
+    // Build the dead-letter list from the categorized statements. The generic
+    // warnings only say that something was skipped; here the full body, kind
+    // and name are retained and duplicates collapse by normalized body.
+    const skipReasonByType: Partial<Record<ParsedStatement['type'], string>> = {
+        function: 'Function definitions are not supported and will be skipped',
+        trigger: 'Trigger definitions are not supported and will be skipped',
+        policy: 'Policy definitions are not supported and will be skipped',
+        extension: 'Extension statements are not supported and will be skipped',
+        type: 'Non-enum type definitions are not supported and will be skipped',
+    };
+
+    const deadLetterByKey = new Map<string, SQLSkippedStatement>();
+    for (const statement of statements) {
+        if (
+            statement.type === 'type' &&
+            statement.sql.toUpperCase().includes('AS ENUM')
+        ) {
+            continue;
+        }
+
+        const reason = skipReasonByType[statement.type];
+        if (!reason) {
+            continue;
+        }
+
+        const normalizedBody = normalizeSqlStatementBody(statement.sql);
+        const existing = deadLetterByKey.get(normalizedBody);
+        if (existing) {
+            existing.occurrences = (existing.occurrences ?? 1) + 1;
+            continue;
+        }
+
+        const nameMatch = statement.sql.match(
+            /CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|TRIGGER|POLICY|EXTENSION|TYPE)\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z0-9_$."]+\.)?["`]?([A-Za-z0-9_$]+)["`]?/i
+        );
+
+        deadLetterByKey.set(normalizedBody, {
+            index: deadLetterByKey.size + 1,
+            kind: statement.type,
+            name: nameMatch?.[1],
+            sql: statement.sql,
+            normalizedBody,
+            reason,
+            occurrences: 1,
+            startLine: undefined,
+            endLine: undefined,
+        });
+    }
+
+    const skippedStatements = Array.from(deadLetterByKey.values());
+    const resultWarnings = [...warnings];
+    if (skippedStatements.length > 0) {
+        resultWarnings.push(
+            `Skipped ${skippedStatements.length} unsupported statement${
+                skippedStatements.length === 1 ? '' : 's'
+            } during import; their full bodies are retained in the dead-letter list.`
+        );
+    }
+
     return {
         tables,
         relationships: uniqueRelationships,
         enums: enumTypes.length > 0 ? enumTypes : undefined,
-        warnings: warnings.length > 0 ? warnings : undefined,
+        warnings: resultWarnings.length > 0 ? resultWarnings : undefined,
+        skippedStatements,
+        deadLetters: skippedStatements,
+        skippedCount: skippedStatements.length,
     };
 }
 

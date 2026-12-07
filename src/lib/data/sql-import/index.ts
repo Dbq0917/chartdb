@@ -6,11 +6,165 @@ import { fromPostgresDump } from './dialect-importers/postgresql/postgresql-dump
 import { fromSQLServer } from './dialect-importers/sqlserver/sqlserver';
 import { fromSQLite } from './dialect-importers/sqlite/sqlite';
 import { fromOracle, isOracleFormat } from './dialect-importers/oracle/oracle';
-import type { SQLParserResult } from './common';
+import type { SQLParserResult, SQLSkippedStatement } from './common';
 import { convertToChartDBDiagram } from './common';
 import { adjustTablePositions } from '@/lib/domain/db-table';
 import { fromMySQL, isMySQLFormat } from './dialect-importers/mysql/mysql';
 import { getTableIndexesWithPrimaryKey } from '@/lib/domain/db-index';
+
+export interface SqlImportReport {
+    warnings: string[];
+    /** Dead-letter list: every skipped trigger/function/... with full body. */
+    skippedStatements: SQLSkippedStatement[];
+    skippedCount: number;
+}
+
+export interface SqlImportResult {
+    diagram: Diagram;
+    report: SqlImportReport;
+}
+
+interface SqlImportParams {
+    sqlContent: string;
+    sourceDatabaseType: DatabaseType;
+    targetDatabaseType?: DatabaseType;
+}
+
+/**
+ * Run the dialect parser for the given script and return the raw parser result
+ * together with the resolved (possibly auto-detected) source database type.
+ */
+async function parseSqlToParserResult({
+    sqlContent,
+    sourceDatabaseType,
+}: {
+    sqlContent: string;
+    sourceDatabaseType: DatabaseType;
+}): Promise<{
+    parserResult: SQLParserResult;
+    resolvedDatabaseType: DatabaseType;
+}> {
+    // If source database type is GENERIC, try to auto-detect the type
+    if (sourceDatabaseType === DatabaseType.GENERIC) {
+        const detectedType = detectDatabaseType(sqlContent);
+        if (detectedType) {
+            sourceDatabaseType = detectedType;
+        } else {
+            sourceDatabaseType = DatabaseType.POSTGRESQL;
+        }
+    }
+
+    let parserResult: SQLParserResult;
+
+    // Select the appropriate parser based on database type
+    switch (sourceDatabaseType) {
+        case DatabaseType.POSTGRESQL:
+        case DatabaseType.COCKROACHDB:
+            // Check if the SQL is from pg_dump and use the appropriate parser
+            // CockroachDB uses PostgreSQL-compatible syntax
+            if (isPgDumpFormat(sqlContent)) {
+                parserResult = await fromPostgresDump(sqlContent);
+            } else {
+                parserResult = await fromPostgres(sqlContent);
+            }
+            break;
+        case DatabaseType.MYSQL:
+        case DatabaseType.MARIADB:
+            parserResult = await fromMySQL(sqlContent);
+            break;
+        case DatabaseType.SQL_SERVER:
+            parserResult = await fromSQLServer(sqlContent);
+            break;
+        case DatabaseType.SQLITE:
+            parserResult = await fromSQLite(sqlContent);
+            break;
+        case DatabaseType.ORACLE:
+            parserResult = await fromOracle(sqlContent);
+            break;
+        default:
+            throw new Error(`Unsupported database type: ${sourceDatabaseType}`);
+    }
+
+    return { parserResult, resolvedDatabaseType: sourceDatabaseType };
+}
+
+/**
+ * Convert a parser result into the finalized, positioned and sorted diagram.
+ */
+function finalizeParserResultToDiagram({
+    parserResult,
+    resolvedDatabaseType,
+    targetDatabaseType = DatabaseType.GENERIC,
+}: {
+    parserResult: SQLParserResult;
+    resolvedDatabaseType: DatabaseType;
+    targetDatabaseType?: DatabaseType;
+}): Diagram {
+    const diagram = convertToChartDBDiagram(
+        parserResult,
+        resolvedDatabaseType,
+        targetDatabaseType
+    );
+
+    const adjustedTables = adjustTablePositions({
+        tables: diagram.tables ?? [],
+        relationships: diagram.relationships ?? [],
+        mode: 'perSchema',
+    });
+
+    const sortedTables = adjustedTables
+        .map((table) => ({
+            ...table,
+            indexes: getTableIndexesWithPrimaryKey({ table }),
+        }))
+        .sort((a, b) => {
+            if (a.isView === b.isView) {
+                return a.name.localeCompare(b.name);
+            }
+            return a.isView ? 1 : -1;
+        });
+
+    return {
+        ...diagram,
+        tables: sortedTables,
+    };
+}
+
+function buildImportReport(parserResult: SQLParserResult): SqlImportReport {
+    const skippedStatements =
+        parserResult.skippedStatements ?? parserResult.deadLetters ?? [];
+    return {
+        warnings: parserResult.warnings ?? [],
+        skippedStatements,
+        skippedCount: parserResult.skippedCount ?? skippedStatements.length,
+    };
+}
+
+/**
+ * Parse SQL and convert to a Diagram, returning the import report as well.
+ * The report contains count-aware warnings and the dead-letter list of
+ * skipped statements (triggers, functions, ...) with their full bodies.
+ */
+export async function sqlImportToDiagramWithReport({
+    sqlContent,
+    sourceDatabaseType,
+    targetDatabaseType = DatabaseType.GENERIC,
+}: SqlImportParams): Promise<SqlImportResult> {
+    const { parserResult, resolvedDatabaseType } = await parseSqlToParserResult(
+        { sqlContent, sourceDatabaseType }
+    );
+
+    const diagram = finalizeParserResultToDiagram({
+        parserResult,
+        resolvedDatabaseType,
+        targetDatabaseType,
+    });
+
+    return {
+        diagram,
+        report: buildImportReport(parserResult),
+    };
+}
 
 /**
  * Detect if SQL content is from pg_dump format
@@ -182,80 +336,12 @@ export async function sqlImportToDiagram({
     sourceDatabaseType: DatabaseType;
     targetDatabaseType: DatabaseType;
 }): Promise<Diagram> {
-    // If source database type is GENERIC, try to auto-detect the type
-    if (sourceDatabaseType === DatabaseType.GENERIC) {
-        const detectedType = detectDatabaseType(sqlContent);
-        if (detectedType) {
-            sourceDatabaseType = detectedType;
-        } else {
-            sourceDatabaseType = DatabaseType.POSTGRESQL;
-        }
-    }
-
-    let parserResult: SQLParserResult;
-
-    // Select the appropriate parser based on database type
-    switch (sourceDatabaseType) {
-        case DatabaseType.POSTGRESQL:
-        case DatabaseType.COCKROACHDB:
-            // Check if the SQL is from pg_dump and use the appropriate parser
-            // CockroachDB uses PostgreSQL-compatible syntax
-            if (isPgDumpFormat(sqlContent)) {
-                parserResult = await fromPostgresDump(sqlContent);
-            } else {
-                parserResult = await fromPostgres(sqlContent);
-            }
-            break;
-        case DatabaseType.MYSQL:
-        case DatabaseType.MARIADB:
-            // Check if the SQL is from MySQL dump and use the appropriate parser
-            parserResult = await fromMySQL(sqlContent);
-
-            break;
-        case DatabaseType.SQL_SERVER:
-            parserResult = await fromSQLServer(sqlContent);
-            break;
-        case DatabaseType.SQLITE:
-            parserResult = await fromSQLite(sqlContent);
-            break;
-        case DatabaseType.ORACLE:
-            parserResult = await fromOracle(sqlContent);
-            break;
-        default:
-            throw new Error(`Unsupported database type: ${sourceDatabaseType}`);
-    }
-
-    // Convert the parsed SQL to a diagram
-    const diagram = convertToChartDBDiagram(
-        parserResult,
+    const { diagram } = await sqlImportToDiagramWithReport({
+        sqlContent,
         sourceDatabaseType,
-        targetDatabaseType
-    );
-
-    const adjustedTables = adjustTablePositions({
-        tables: diagram.tables ?? [],
-        relationships: diagram.relationships ?? [],
-        mode: 'perSchema',
+        targetDatabaseType,
     });
-
-    const sortedTables = adjustedTables
-        .map((table) => ({
-            ...table,
-            indexes: getTableIndexesWithPrimaryKey({ table }),
-        }))
-        .sort((a, b) => {
-            if (a.isView === b.isView) {
-                // Both are either tables or views, so sort alphabetically by name
-                return a.name.localeCompare(b.name);
-            }
-            // If one is a view and the other is not, put tables first
-            return a.isView ? 1 : -1;
-        });
-
-    return {
-        ...diagram,
-        tables: sortedTables,
-    };
+    return diagram;
 }
 
 /**

@@ -8,6 +8,8 @@ import type {
     SQLCheckConstraint,
 } from '../../common';
 import { buildSQLFromAST } from '../../common';
+import { collectDeadLetters } from '@/lib/data/sql-statements';
+import type { SQLSkippedStatement } from '../../common';
 
 /**
  * Extract CHECK constraints from CREATE TABLE statements
@@ -383,6 +385,16 @@ function detectInlineReferences(sqlContent: string): {
 }
 
 export async function fromMySQL(sqlContent: string): Promise<SQLParserResult> {
+    // Account for every routine in the dump up front: triggers/functions/
+    // procedures/events are not modelled in the diagram, so their full bodies
+    // are retained as dead letters with an exact count instead of vanishing
+    // behind a generic warning.
+    const deadLetterReport = collectDeadLetters(sqlContent, {
+        dialect: 'mysql',
+    });
+    const skippedStatements: SQLSkippedStatement[] =
+        deadLetterReport.deadLetters.map((letter) => ({ ...letter }));
+
     // Check for inline REFERENCES before proceeding
     const { found, line } = detectInlineReferences(sqlContent);
     if (found) {
@@ -1171,7 +1183,17 @@ export async function fromMySQL(sqlContent: string): Promise<SQLParserResult> {
             addedRelationships
         );
 
-        return { tables, relationships };
+        return {
+            tables,
+            relationships,
+            warnings:
+                deadLetterReport.warnings.length > 0
+                    ? deadLetterReport.warnings
+                    : undefined,
+            skippedStatements,
+            deadLetters: skippedStatements,
+            skippedCount: deadLetterReport.skippedCount,
+        };
     } catch (error) {
         console.error('Error in MySQL dump parser:', error);
 

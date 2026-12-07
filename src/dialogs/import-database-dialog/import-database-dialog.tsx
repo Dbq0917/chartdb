@@ -12,9 +12,10 @@ import { useChartDB } from '@/hooks/use-chartdb';
 import { useRedoUndoStack } from '@/hooks/use-redo-undo-stack';
 import { useTranslation } from 'react-i18next';
 import type { BaseDialogProps } from '../common/base-dialog-props';
-import { sqlImportToDiagram } from '@/lib/data/sql-import';
+import { sqlImportToDiagramWithReport } from '@/lib/data/sql-import';
 import { importDBMLToDiagram } from '@/lib/dbml/dbml-import/dbml-import';
 import type { ImportMethod } from '@/lib/import-method/import-method';
+import { useToast } from '@/components/toast/use-toast';
 
 export interface ImportDatabaseDialogProps extends BaseDialogProps {
     databaseType: DatabaseType;
@@ -45,6 +46,7 @@ export const ImportDatabaseDialog: React.FC<ImportDatabaseDialogProps> = ({
     const [scriptResult, setScriptResult] = useState('');
     const { resetRedoStack, resetUndoStack } = useRedoUndoStack();
     const { t } = useTranslation();
+    const { toast } = useToast();
     const [databaseEdition, setDatabaseEdition] = useState<
         DatabaseEdition | undefined
     >();
@@ -62,13 +64,16 @@ export const ImportDatabaseDialog: React.FC<ImportDatabaseDialogProps> = ({
 
     const importDatabase = useCallback(async () => {
         let diagram: Diagram | undefined;
+        let skippedStatementCount = 0;
 
         if (importMethod === 'ddl') {
-            diagram = await sqlImportToDiagram({
+            const result = await sqlImportToDiagramWithReport({
                 sqlContent: scriptResult,
                 sourceDatabaseType: databaseType,
                 targetDatabaseType: databaseType,
             });
+            diagram = result.diagram;
+            skippedStatementCount = result.report.skippedCount;
         } else if (importMethod === 'dbml') {
             diagram = await importDBMLToDiagram(scriptResult, {
                 databaseType,
@@ -92,6 +97,16 @@ export const ImportDatabaseDialog: React.FC<ImportDatabaseDialogProps> = ({
         const newRelationshipsNumber = diagram.relationships?.length ?? 0;
         if (newTablesNumber === 0 && newRelationshipsNumber === 0) {
             return;
+        }
+
+        if (skippedStatementCount > 0) {
+            toast({
+                title: `Skipped ${skippedStatementCount} unsupported statement${
+                    skippedStatementCount === 1 ? '' : 's'
+                }`,
+                description:
+                    'Triggers/functions were not added to the diagram. Their full bodies are kept in the dead-letter list in the import panel.',
+            });
         }
 
         // Close dialog immediately to prevent re-render blocking
@@ -148,6 +163,7 @@ export const ImportDatabaseDialog: React.FC<ImportDatabaseDialogProps> = ({
         resetUndoStack,
         closeImportDatabaseDialog,
         existingTables,
+        toast,
     ]);
 
     return (

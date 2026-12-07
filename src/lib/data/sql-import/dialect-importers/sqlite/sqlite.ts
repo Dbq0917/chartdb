@@ -6,7 +6,9 @@ import type {
     SQLForeignKey,
     SQLASTNode,
     SQLCheckConstraint,
+    SQLSkippedStatement,
 } from '../../common';
+import { collectDeadLetters } from '@/lib/data/sql-statements';
 import type {
     TableReference,
     ColumnReference,
@@ -31,6 +33,23 @@ export async function fromSQLite(sqlContent: string): Promise<SQLParserResult> {
     const tables: SQLTable[] = [];
     const relationships: SQLForeignKey[] = [];
     const tableMap: Record<string, string> = {}; // Maps table name to its ID
+
+    // Triggers (and any other routines) are not modelled in the diagram. Keep
+    // their full bodies in the dead-letter list with an exact skip count.
+    const deadLetterReport = collectDeadLetters(sqlContent, {
+        dialect: 'sqlite',
+    });
+    const skippedStatements: SQLSkippedStatement[] =
+        deadLetterReport.deadLetters.map((letter) => ({ ...letter }));
+    const skippedResultFields = {
+        warnings:
+            deadLetterReport.warnings.length > 0
+                ? deadLetterReport.warnings
+                : undefined,
+        skippedStatements,
+        deadLetters: skippedStatements,
+        skippedCount: deadLetterReport.skippedCount,
+    };
 
     try {
         // SPECIAL HANDLING: Direct regex-based parser for SQLite DDL
@@ -69,7 +88,11 @@ export async function fromSQLite(sqlContent: string): Promise<SQLParserResult> {
                 return isValidForeignKeyRelationship(rel, tables);
             });
 
-            return { tables, relationships: validRelationships };
+            return {
+                tables,
+                relationships: validRelationships,
+                ...skippedResultFields,
+            };
         }
 
         // Preprocess SQL to handle SQLite quoted identifiers
@@ -126,7 +149,11 @@ export async function fromSQLite(sqlContent: string): Promise<SQLParserResult> {
         // Extract check constraints and add to tables
         addCheckConstraintsToTables(sqlContent, tables);
 
-        return { tables, relationships: validRelationships };
+        return {
+            tables,
+            relationships: validRelationships,
+            ...skippedResultFields,
+        };
     } catch (error) {
         console.error('Error parsing SQLite SQL:', error);
         throw error;

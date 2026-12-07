@@ -81,6 +81,36 @@ export interface SQLParserResult {
     types?: SQLCustomType[];
     enums?: SQLEnumType[];
     warnings?: string[];
+    /**
+     * Statements that were parsed from the dump but not represented in the
+     * diagram (e.g. skipped triggers/functions). Each entry keeps the full
+     * original body; the list is deduplicated by normalized body.
+     */
+    skippedStatements?: SQLSkippedStatement[];
+    /** Alias of `skippedStatements` using the dead-letter terminology. */
+    deadLetters?: SQLSkippedStatement[];
+    /** Number of unique skipped statements. */
+    skippedCount?: number;
+}
+
+export interface SQLSkippedStatement {
+    /** 1-based position of the statement in the source script. */
+    index: number;
+    /** Classification, e.g. `trigger`, `function`, `procedure`, `event`. */
+    kind: string;
+    /** Extracted object name when available. */
+    name?: string;
+    /** Full original statement body (including the compound body). */
+    sql: string;
+    /** Normalized body used for dedup identity. */
+    normalizedBody: string;
+    /** Human-readable reason why the statement was skipped. */
+    reason: string;
+    /** Number of occurrences of the same normalized body in the source. */
+    occurrences?: number;
+    /** Source line range. */
+    startLine?: number;
+    endLine?: number;
 }
 
 // Define more specific types for SQL AST nodes

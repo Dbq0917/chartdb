@@ -34,7 +34,12 @@ import { useTheme } from '@/hooks/use-theme';
 import type { OnChange } from '@monaco-editor/react';
 import { useDebounce } from '@/hooks/use-debounce-v2';
 import { InstructionsSection } from './instructions-section/instructions-section';
-import { parseSQLError } from '@/lib/data/sql-import';
+import {
+    parseSQLError,
+    sqlImportToDiagramWithReport,
+} from '@/lib/data/sql-import';
+import type { SQLSkippedStatement } from '@/lib/data/sql-import/common';
+import { SqlDeadLetterList } from './sql-dead-letter-list';
 import type { editor, IDisposable } from 'monaco-editor';
 import { waitFor } from '@/lib/utils';
 import {
@@ -47,7 +52,6 @@ import type { ImportMethod } from '@/lib/import-method/import-method';
 import { detectImportMethod } from '@/lib/import-method/detect-import-method';
 import { verifyDBML } from '@/lib/dbml/dbml-import/verify-dbml';
 import { importDBMLToDiagram } from '@/lib/dbml/dbml-import/dbml-import';
-import { sqlImportToDiagram } from '@/lib/data/sql-import';
 import {
     clearErrorHighlight,
     highlightErrorLine,
@@ -114,6 +118,7 @@ export const ImportDatabase: React.FC<ImportDatabaseProps> = ({
     const [sqlValidation, setSqlValidation] = useState<ValidationResult | null>(
         null
     );
+    const [deadLetters, setDeadLetters] = useState<SQLSkippedStatement[]>([]);
     const [isAutoFixing, setIsAutoFixing] = useState(false);
     const [showAutoFixButton, setShowAutoFixButton] = useState(false);
 
@@ -134,6 +139,7 @@ export const ImportDatabase: React.FC<ImportDatabaseProps> = ({
         if (importMethod === 'query') {
             setSqlValidation(null);
             setShowAutoFixButton(false);
+            setDeadLetters([]);
             return;
         }
 
@@ -141,10 +147,12 @@ export const ImportDatabase: React.FC<ImportDatabaseProps> = ({
             setSqlValidation(null);
             setShowAutoFixButton(false);
             setErrorMessage('');
+            setDeadLetters([]);
             return;
         }
 
         if (importMethod === 'dbml') {
+            setDeadLetters([]);
             // Validate DBML by parsing it
             const validateResponse = verifyDBML(scriptResult, { databaseType });
             if (!validateResponse.hasError) {
@@ -233,24 +241,28 @@ export const ImportDatabase: React.FC<ImportDatabaseProps> = ({
 
                 // Try to parse and count tables/relationships for successful validation
                 try {
-                    const diagram = await sqlImportToDiagram({
-                        sqlContent: scriptResult,
-                        sourceDatabaseType: databaseType,
-                        targetDatabaseType: databaseType,
-                    });
+                    const { diagram, report } =
+                        await sqlImportToDiagramWithReport({
+                            sqlContent: scriptResult,
+                            sourceDatabaseType: databaseType,
+                            targetDatabaseType: databaseType,
+                        });
 
                     setSqlValidation({
                         ...validation,
                         tableCount: diagram.tables?.length ?? 0,
                         relationshipCount: diagram.relationships?.length ?? 0,
                     });
+                    setDeadLetters(report.skippedStatements);
                 } catch {
                     // If parsing fails, just show validation without counts
                     setSqlValidation(validation);
+                    setDeadLetters([]);
                 }
             } else if (!result.success && result.error) {
                 setSqlValidation(validation);
                 setErrorMessage(result.error);
+                setDeadLetters([]);
             }
         });
     }, [importMethod, scriptResult, databaseType, clearDecorations]);
@@ -555,6 +567,10 @@ export const ImportDatabase: React.FC<ImportDatabaseProps> = ({
                         importMethod={importMethod}
                     />
                 ) : null}
+
+                {importMethod === 'ddl' ? (
+                    <SqlDeadLetterList items={deadLetters} />
+                ) : null}
             </div>
         ),
         [
@@ -567,6 +583,7 @@ export const ImportDatabase: React.FC<ImportDatabaseProps> = ({
             sqlValidation,
             isAutoFixing,
             handleErrorClick,
+            deadLetters,
         ]
     );
 

@@ -6,6 +6,10 @@ import {
     isKeyword,
     strHasQuotes,
 } from './common';
+import {
+    dedupeSqlStatements,
+    wrapSqlScriptWithTransaction,
+} from '@/lib/data/sql-statements';
 import type { Diagram } from '@/lib/domain/diagram';
 import type { DBTable } from '@/lib/domain/db-table';
 import type { DBField } from '@/lib/domain/db-field';
@@ -184,13 +188,11 @@ export function exportMySQL({
     const tables = diagram.tables;
     const relationships = diagram.relationships;
 
-    // Start SQL script
-    let sqlScript = '-- MySQL database export\n';
+    // Body of the script. The shared transaction wrapper adds the balanced
+    // START/COMMIT markers and the canonical surrounding whitespace.
+    let sqlScript = '';
 
     if (!onlyRelationships) {
-        // MySQL doesn't really use transactions for DDL statements but we'll add it for consistency
-        sqlScript += 'START TRANSACTION;\n';
-
         // Create databases (schemas) if they don't exist
         const schemas = new Set<string>();
         tables.forEach((table) => {
@@ -207,8 +209,9 @@ export function exportMySQL({
             sqlScript += '\n';
         }
 
-        // Generate table creation SQL
-        sqlScript += tables
+        // Generate table creation SQL. Normalized-body dedup keeps the same
+        // statement from being emitted twice.
+        const tableStatements = tables
             .map((table: DBTable) => {
                 // Skip views
                 if (table.isView) {
@@ -433,14 +436,12 @@ export function exportMySQL({
                     })()
                 }\n`;
             })
-            .filter(Boolean) // Remove empty strings (views)
-            .join('\n');
+            .filter(Boolean); // Remove empty strings (views)
+        sqlScript += dedupeSqlStatements(tableStatements).join('\n');
     }
 
     // Generate foreign keys
     if (relationships.length > 0) {
-        sqlScript += '\n-- Foreign key constraints\n';
-
         const foreignKeys = relationships
             .map((r: DBRelationship) => {
                 const sourceTable = tables.find(
@@ -513,11 +514,17 @@ export function exportMySQL({
             })
             .filter(Boolean); // Remove empty strings
 
-        sqlScript += foreignKeys.join('\n');
+        const uniqueForeignKeys = dedupeSqlStatements(foreignKeys);
+        if (uniqueForeignKeys.length > 0) {
+            sqlScript += `\n-- Foreign key constraints\n${uniqueForeignKeys.join(
+                '\n'
+            )}`;
+        }
     }
 
-    // Commit transaction
-    sqlScript += '\n\nCOMMIT;\n';
-
-    return sqlScript;
+    return wrapSqlScriptWithTransaction({
+        header: '-- MySQL database export',
+        begin: 'START TRANSACTION;',
+        body: sqlScript,
+    });
 }
